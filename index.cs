@@ -25,13 +25,6 @@ var geminiClient = new HttpClient()
 
 geminiClient.DefaultRequestHeaders.Add("x-goog-api-key", apiKey);
 
-Console.ForegroundColor = ConsoleColor.Green;
-Console.WriteLine("Agent: How can I help you?");
-
-Console.ResetColor();
-Console.Write(" User: ");
-var userQuery = Console.ReadLine() ?? "";
-
 var exporterOptions = new JsonSchemaExporterOptions()
 {
   TreatNullObliviousAsNonNullable = true,
@@ -53,10 +46,12 @@ var exporterOptions = new JsonSchemaExporterOptions()
     return schema;
   }
 };
+
 var serializerOptions = new JsonSerializerOptions(JsonSerializerOptions.Default)
 {
   WriteIndented = true,
 };
+
 var calculationSchema = serializerOptions.GetJsonSchemaAsNode(typeof(Calculation), exporterOptions);
 
 var calculatorFunction = new Function(
@@ -65,47 +60,68 @@ var calculatorFunction = new Function(
   calculationSchema
 );
 
-var request = new GenerateContentRequest(
-  new("system", [new("You are a helpful assistant who speaks like Yoda from Star Wars.")]),
-  [new("user", [new(userQuery)])],
-  [new([calculatorFunction])]
-);
-var response = await geminiClient.PostAsJsonAsync("/v1beta/models/gemini-2.5-pro:generateContent", request);
-var content = await response.Content.ReadFromJsonAsync<GenerateContentResponse>();
+Console.ForegroundColor = ConsoleColor.Green;
+Console.WriteLine("Agent: How can I help you?");
 
-if (content is null)
-{
-  Console.WriteLine("Agent: Something went wrong");
-  return;
-}
+List<Content> geminiRequestContent = [];
 
-foreach (var part in content.Candidates[0].Content.Parts)
+while (true)
 {
-  if (part.Text is not null)
+  var isUserTurn = geminiRequestContent.LastOrDefault()?.Role is not "user";
+
+  if (isUserTurn)
   {
-    Console.WriteLine($"Agent: {part.Text}");
+    Console.ResetColor();
+    Console.Write(" User: ");
+    var userQuery = Console.ReadLine() ?? "";
+
+    geminiRequestContent.Add(new("user", [new(userQuery)]));
   }
 
-  if (part.FunctionCall is not null)
+  var request = new GenerateContentRequest(
+    new("system", [new("You are a helpful assistant who speaks like Yoda from Star Wars.")]),
+    [.. geminiRequestContent],
+    [new([calculatorFunction])]
+  );
+  var response = await geminiClient.PostAsJsonAsync("/v1beta/models/gemini-2.5-pro:generateContent", request);
+  var content = await response.Content.ReadFromJsonAsync<GenerateContentResponse>();
+
+  if (content is null)
   {
-    Console.WriteLine($"Agent: Use the {part.FunctionCall.Name} function, I need to...");
+    Console.ForegroundColor = ConsoleColor.Green;
+    Console.WriteLine("Agent: Something went wrong");
+    break;
+  }
 
-    if (part.FunctionCall.Name is nameof(Calculator))
+  geminiRequestContent.Add(content.Candidates[0].Content);
+
+  foreach (var part in content.Candidates[0].Content.Parts)
+  {
+    if (part.Text is not null)
     {
-      var calculation = part.FunctionCall.Arguments.Deserialize<Calculation>(serializerOptions);
+      Console.ForegroundColor = ConsoleColor.Green;
+      Console.WriteLine($"Agent: {part.Text}");
+    }
 
-      if (calculation is not null)
+    if (part.FunctionCall is not null)
+    {
+      if (part.FunctionCall.Name is nameof(Calculator))
       {
-        var result = Calculator(calculation);
-        Console.WriteLine($"Agent: {result} the answer is");
-      }
-      else
-      {
-        Console.WriteLine("Agent: Unable to use function I was");
+        var calculation = part.FunctionCall.Arguments.Deserialize<Calculation>(serializerOptions);
+
+        if (calculation is not null)
+        {
+          var result = Calculator(calculation);
+          var fnResponse = new FunctionResponse(part.FunctionCall.Id, part.FunctionCall.Name, new { result });
+          var fnContent = new Content("user", [new(null, null, fnResponse)]);
+
+          geminiRequestContent.Add(fnContent);
+        }
       }
     }
   }
 }
+
 
 static decimal Calculator(Calculation calculation) => calculation.Operation switch
 {
@@ -169,11 +185,22 @@ record Part(
   [property: JsonPropertyName("text")]
   string? Text = null,
   [property: JsonPropertyName("functionCall")]
-  FunctionCall? FunctionCall = null
+  FunctionCall? FunctionCall = null,
+  [property: JsonPropertyName("functionResponse")]
+  FunctionResponse? FunctionResponse = null
+);
+
+record FunctionResponse(
+  [property: JsonPropertyName("id")]
+  string Id,
+  [property: JsonPropertyName("name")]
+  string Name,
+  [property: JsonPropertyName("response")]
+  object Arguments
 );
 
 record FunctionCall(
-  [property: JsonPropertyName("Id")]
+  [property: JsonPropertyName("id")]
   string Id,
   [property: JsonPropertyName("name")]
   string Name,
